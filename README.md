@@ -1,9 +1,9 @@
 # UsiaRelay — USI 将棋エンジン遠隔対局システム
 
-自宅 PC の将棋エンジン(USI)を、VPS 上のリレー経由で外部 PC の GUI から使仕組みです。
+自宅 PC の将棋エンジン(USI)を、VPS 上のリレー経由で外部 PC の GUI から使う仕組みです。
 通信は **アプリ層 AES-GCM で暗号化された WebSocket** で、中間の VPS は鍵を持たずバイト転送だけを行います。
 
-- 設計の唯一の権威: [`spec.md`](spec.md)(v4.3.1 / wire ver=5)
+- 設計の唯一の権威: [`spec.md`](spec.md)(v4.3.2 / wire ver=5)
 - 開発エージェント向けメモ: `AGENTS.md`
 
 ```
@@ -47,13 +47,13 @@ dotnet test Usia.Tests/Usia.Tests.csproj
 dotnet publish Usia.Relay        -c Release -r linux-x64 --self-contained false -o publish/relay
 
 # 自宅 PC 用エージェント(Windows の場合。Linux は -r linux-x64)
-dotnet publish Usia.RemoteAgent  -c Release -r win-x64   --self-contained -o publish/agent-win
+dotnet publish Usia.RemoteAgent  -c Release -r win-x64   --self-contained -p:PublishSingleFile=true -o publish/agent-win
 
 # 外部 PC(GUI 側)用プロキシ
-dotnet publish Usia.Proxy        -c Release -r win-x64   --self-contained -o publish/proxy
+dotnet publish Usia.Proxy        -c Release -r win-x64   --self-contained -p:PublishSingleFile=true -o publish/proxy
 ```
 
-成果物はそれぞれ `UsiRelay` / `UsiRemoteAgent`(Windows では `.exe`)、`UsiProxy.exe`。
+`-p:PublishSingleFile=true` により RemoteAgent / Proxy は**自己完結型の単一 exe**(`UsiRemoteAgent.exe` / `UsiProxy.exe`・各約 70MB)になる——デプロイは「exe 1 個 + JSON 設定」のコピーだけでよい(同梱の `.pdb` は任意)。Relay はマルチファイル配置のまま。
 
 ## 事前準備: 共通鍵と agentId の作成
 
@@ -114,7 +114,7 @@ journalctl -u usirelay -f    # "UsiRelay listening on http://0.0.0.0:8710" が�
 ### 2. UsiRemoteAgent(自宅 PC)
 
 任意のディレクトリに展開し、`remoteagent.json` を exe と同じ場所に置くか、起動引数でパスを渡す。
-エンジンの実行ファイルパス(`engines[].path`)が正しいことを確認する。
+エンジンの実行ファイルパス(`engines[].path`)は**絶対パスで書く**(相対パスだと起動自体が失敗するか、PATH 経由で見つかった場合にカレントディレクトリが不正になる)。エージェントはエンジンプロセスを起動するとき、その exe のあるフォルダを子プロセスのカレントディレクトリとして自動的に設定する(`WorkingDirectory` のため、他エンジンを同時実行しても競合しない)。これにより評価関数ファイル等の相対パス解決は正しく動く。実際に設定された cwd はエージェントログの `engine started pid=... cwd=...` 行で確認できる。
 
 **手動起動**(基本方針):
 
@@ -155,12 +155,12 @@ C:\usia\proxy\UsiProxy.exe
 
 1. **VPS**: systemd で自動起動済みのはず。確認は `journalctl -u usirelay` の `listening` 行
 2. **自宅 PC**: UsiRemoteAgent を起動(watchdog 経由可)。ログの `connected to ...` を確認
-3. **外部 PC**: GUI で対局を開始(=UsiProxy がエンジンとして起動される)。初回コマンドでハンドシェイクが走り、確立後に `id name ...` / `uciok` が返れば成功
+3. **外部 PC**: GUI で対局を開始(=UsiProxy がエンジンとして起動される)。初回コマンドでハンドシェイクが走り、確立後に `id name ...` / `usiok` が返れば成功
 
 GUI からの接続をエージェントが待つ形になるため、**エージェントは必ず GUI より先に起動**しておくこと。
 多少の前後ならリレーのキュー(GUI→エージェント方向のみ・64 フレーム)で吸収されるが、ハンドシェイクタイムアウト(15 秒)に達すると UsiProxy は終了する。HS はプロセス生涯で 1 回しか行われない(§10/§11)ため、GUI 側でエンジンを再起動(=UsiProxy を起動し直し)する必要がある。
 
-> **補足(正常挙動)**: エンジンの起動出力(id 行〜uciok)が**2 回表示されるのは仕様通り**です(spec §14)。確立時の pre-boot flush と、GUI が自分で送った `usi` の転送の両方が届くためで、USI クライアントは重複を許容します。
+> **補足(正常挙動)**: エンジンの起動出力(id 行〜usiok)が**2 回表示されるのは仕様通り**です(spec §14)。確立時の pre-boot flush と、GUI が自分で送った `usi` の転送の両方が届くためで、USI クライアントは重複を許容します。
 
 ## 設定ファイル フォーマット
 
@@ -254,6 +254,9 @@ UsiRelay は ASP.NET Core の標準挙動(systemd `Restart=always` で回収)。
 | GUI が起動しても無応答→切断 | エージェントが起動しているか。stdout の `# UsiaProxy: ...` コメント行に理由が出る(USI は `#` 行を無視する仕様なので GUI は動かなくなる) |
 | `rejected: NO_CAPACITY` | `maxEngines` に対して接続中のセッションが多い。parking 中セッションが LRU で退避されるまで待つ、または増やす |
 | `UNKNOWN_ENGINE` | `guiproxy.json` の `engine` がエージェント側の `engines[].id` に存在しない |
+| `rejected: ENGINE_NO_USIOK` | エンジンが `usi` 送信後 12 秒以内に **`usiok`**(USI の正式応答。チェスの `uciok` でも可)を返さなかった。エージェントログの `engine diagnosis (...)` 行にエンジン stdout/stderr がダンプされるので見る。まず手動でエンジンを実行し、`usi` と打って `usiok` が返るか(とその所要時間)を確認すること。評価関数のロードが 12 秒を超える場合は要相談 |
+| `rejected: ENGINE_START_FAILED` | `engines[].path` の exe が起動できない(絶対パスか・存在するか・ウィルス対策ソフトでのブロックを確認) |
+| `rejected: ENGINE_NO_READYOK` | `usiok` は返ったが後続の `isready` に応答しない。エンジン側の異常 |
 | tag 検証失敗で切断(両端ログ) | `keyB64` または `agentId` の不一致を疑う。**同じ sessionId で再試行しても開けないので再接続になる**(仕様 §5–8) |
 | 日本語が文字化けする | 本番不要の設定だが、シェルで読む logs は UTF-8。CP932 コンソールだと表示だけが壊れる(実ファイルは正常) |
 | 設定を変えたのに動かない | watchdog が exit code 2 で停止していないか確認。ビルド済み exe が古い可能性は成否を必ず終了コードで確認する |

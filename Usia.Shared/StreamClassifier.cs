@@ -24,7 +24,7 @@ public static class StreamClassifier
         return EngineReliable.Contains(token) ? StreamKind.Reliable : StreamKind.Lossy;
     }
 
-    /// <summary>起動シーケンス(usi 応答の id/option/usook、定数評価中の出力など)の取り出し用。ブート捕捉分は RELIABLE で送る。</summary>
+    /// <summary>起動シーケンス(usi 応答の id/option/usiok、定数評価中の出力など)の取り出し用。ブート捕捉分は RELIABLE で送る。</summary>
     public static bool IsEngineReadyOk(string line) => FirstToken(line).Equals("readyok", StringComparison.OrdinalIgnoreCase);
 
     private static string FirstToken(string line)

@@ -1,4 +1,4 @@
-# USI リレー対局システム 設計書 v4.3.1(wire ver=5 のまま・実装確定注記追加)
+# USI リレー対局システム 設計書 v4.3.2(wire ver=5 のまま・usiok ハンドシェイクバグ修正)
 
 対象: 自宅PC の将棋エンジン(USI)を、VPS 上のリレー経由で外部 PC の GUI から利用する
 実装言語: .NET (.NET 10 LTS 想定 / API は .NET 8 互換)
@@ -94,7 +94,7 @@ offset size field
 
 ```
 1. P→A HS_INIT {ver:5, sessionId, engine:"gyo"}
-2. A   : maxEngines と空きを確認 → エンジンを新規起動し usi / setoption... / ucinewgame / isready まで完了させる
+2. A   : maxEngines と空きを確認 → エンジンを新規起動し `usi`→**`usiok`**(§14)/ `isready`→`readyok` の応答を待つ
          満杯なら HS_RESP {ok:false, err:"NO_CAPACITY"}(拒否通知は平文のまま。偽造は VPS が自ら切断するのと同等で §2 が許容済み)
 3. A→P HS_RESP {ver:5, sessionId, nonceE, ok:true | err}
 4. 双方 salt=sessionId||nonceE から kInit/kResp を導出
@@ -309,6 +309,7 @@ Registry: agentId → EngineLink(WS1本) / (agentId,sessionId) → GuiLink?
 - **UTF-8 を明示指定**(Windows の CP932 環境で日本語棋士名・棋譜が文字化けする)
 - 転送時は**行終端 CR/LF を含めない**(1 メッセージ = 1 コマンド)。受信側は LF で再結合して stdio に渡す(エンジンの改行差異を吸収)
 - `RedirectStandardInput/Output` に加え **stderr も必ず読むか捨てる**(溜まるとデッドロック)
+- **`usi` への応答は `usiok`**(正式定義: shogidokoro2.stars.ne.jp/usi.html。チェス UCI の `uciok` ではない)。v4.3.1 実装までは `uciok` を待っていたバグがあり、準拠エンジン(将棋所登録可能なもの)を無応答と誤認して拒否していた。v4.3.2 で **両トークン許容**に修正(UCI 移植で `uciok` を返す引擎の救済)。ハンドシェイク失敗時、エージェントは捕捉済み stdout と stderr プレビューを上限付き(12 行・各行 200 字)でログにダンプする
 - underlying socket の **TCP_NODELAY を有効化**(USI は 1 行が短い。Nagle+遅延ACK で往復に数十ms乗り、対局クロックを壊す)。`ClientWebSocketOptions.KeepAliveInterval` も設定しアプリ層 PING と併用
 - **.NET 10 の `Console.In.ReadLineAsync(CancellationToken)` はリダイレクト済み stdin に対して同期的にブロックする**。async メソッドの同期プロローグで素直に呼ぶと呼び出し側スレッドが凍り、並行待受していた終了シグナル(exitTcs 等)が見えないまま EOF まで居座る(e2e phase B で発見)。UsiProxy は stdin ポンプを `Task.Run` で別スレッドに逃がして回避している
 - エンジンの**起動出力は 2 回現れるのが正常**:ハンドシェイク確立時に HS 前に捕捉した boot lines を RELIABLE flush した後、GUI が自分で送った `usi`/`isready` も通常転送されるため。USI クライアントは id 行の重複を許容するので dedup はしない(単純さ優先)
@@ -369,3 +370,4 @@ UsiaRelay.sln
 | **v4.2** | **状態の永続化を全面撤廃**(journal・コマンド replay・gameId・RESUME・SUSPENDED・resultRetentionSec を削除)。異常系はまっさら起動とする方針を確定。parking(生存中はエンジンを kill しない)を追加。ヘッダ 35 バイトに統一 |
 | **v4.3** | **AES-GCM ノンスのストリーム間衝突を修正**(§7 nonce[0]=streamTag)。`agentId` を可変長 ≤128B に拡張しヘッダ=固定 28B+idLen(wire ver=5、HKDF info も対で更新)。RELIABLE に `stop` 追加+方向別既定分類。NO_CAPACITY は平文通知に確定(偽造=切断と等価)。UsiProxy の WS 自動再接続と quit flush 順序を明文化。CTL_* の受信分岐・PING/PONG body・maxFrameBytes を定義、handshakeTimeoutMs 5s→15s。**運用は手動起動原則に確定**(RemoteAgent は任意で watchdog バッチ、Relay 本番のみ systemd、DPAPI 廃止→OS ファイル権限) |
 | **v4.3.1** | **ワイヤ変更なしの実装確定**:ring は全 RELIABLE フレーム(ACK/PING/PONG/CH_CLOSE 含む)を保持——制御フレームの差し替え式は go-back-N の空洞を作るため却下(§9.2)。parking 中は周期性 ACK の生成も停止(§9.3)。`ClientWebSocketOptions.MaxReceivedMessageSize` は .NET に存在しないので maxFrameBytes は受信組み立て時に強制(§12)。.NET 10 `Console.In.ReadLineAsync(ct)` の同期ブロック回避と起動出力の二重表示を明記(§14)。e2e スモーク 3 フェーズ(確立/NO_CAPACITY/Relay 再起動透過復旧)全パス |
+| **v4.3.2** | **バグ修正: `usi` 応答トークンを `usiok` として確定**(§14。正式定義 shogidokoro2.stars.ne.jp/usi.html。v4.3.1 までは UCI の `uciok` を誤って待ち受け、仕様準拠エンジンを拒否していた)。実装は `usiok`/`uciok` 両許容・拒否理由文字列を `ENGINE_NO_USIOK` に変更(自由文字列なのでワイヤ互換への影響なし)。エンジン起動時に子プロセスの実 cwd をログへ、ハンドシェイク失敗時に stdout/stderr 上限ダンプを追加(診断) |

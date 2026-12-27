@@ -6,7 +6,7 @@ namespace Usia.RemoteAgent;
 /// <summary>
 /// 1 sessionId ↔ 1 エンジン子プロセス ↔ 1 SecureSession(Responder)。spec.md v4.3 §6 step2 / §9.3 / §10。
 ///
-/// ・起動: usi → (id/option/uciok を捕捉) → isready → readyok で RespondHandshake(ok)。
+/// ・起動: usi → (id/option/usiok を捕捉) → isready → readyok で RespondHandshake(ok)。
 ///   捕捉したブート出力は Established イベント時に RELIABLE で一斉配送する(§9.1: GUI の設定に影響する行は RELIABLE)
 /// ・parking(§9.3): peer 不在でもエンジンは kill しない。peer なしの探索が searchWithoutPeerSec を超えたときだけ退避
 /// ・エンジン異常終了(§10): コメント行 + CH_CLOSE{ENGINE_DIED} で明示的に終わる。復活は試みない
@@ -25,13 +25,15 @@ public sealed class EngineSession
     private readonly List<string> _bootLines = [];   // Established までの stdout。flush 済みなら空
     private bool _bootFlushed;
     private bool _closing;                            // Destroy/エンジン死亡で既にクローズ手続きに入った
+    private readonly List<string> _stderrPeek = [];   // ハンドシェイク失敗時の診断用だけに保持(§14 の読み捨て自体は変わらない)
+    private const int MaxPeekLines = 12;              // ダンプ上限。ログ氾濫防止
 
     // parking 状態(§9.3)
     public bool PeerPresent { get; private set; } = true;
     public long LastPeerActiveMs { get; private set; } = NowMs;   // LRU は「最も古い切断中」から選ぶ
     private long _engineBusySinceMs = -1;             // go を送って bestmove 未着の間だけ >=0
 
-    private readonly TaskCompletionSource<bool> _uciokSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _usiOkSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<bool> _readyOkSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static long NowMs => Environment.TickCount64;
@@ -80,6 +82,8 @@ public sealed class EngineSession
                 StandardErrorEncoding = AgentLog.Utf8NoBom,
             };
             proc = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null");
+            // 診断: 子プロセスに実際に設定された cwd を必ずログに残す(評価関数等の相対パス解決の検証材料)
+            _log.Info($"session={SidShort} engine started pid={proc.Id} exe=\"{entry.Path}\" cwd=\"{psi.WorkingDirectory}\"");
         }
         catch (Exception e)
         {
@@ -93,18 +97,19 @@ public sealed class EngineSession
         _toEngine.NewLine = "\n"; // §14: 行終端は LF に正規化(受信側も LF で再結合する)
 
         proc.Exited += (_, _) => OnEngineDied();
-        proc.ErrorDataReceived += (_, _) => { /* 捨て読み。デッドロック防止のみが目的 */ };
+        proc.ErrorDataReceived += (_, e) => PeekStderr(e.Data);  // §14: 捨て読み(デッドロック防止)は維持し、診断用に先頭数行だけ上限保持
         proc.OutputDataReceived += (_, e) => { if (e.Data is not null) OnEngineLine(e.Data); };
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
 
         await WriteToEngineAsync("usi").ConfigureAwait(false);
 
-        // uciok → isready → readyok。全体は handshakeTimeoutMs(15s) の内側(SecureSession 側の期限が同時に走る)
-        var done = await Task.WhenAny(_uciokSeen.Task, Task.Delay(TimeSpan.FromSeconds(12), CancellationToken.None)).ConfigureAwait(false);
-        if (done != _uciokSeen.Task || ct.IsCancellationRequested)
+        // usiok → isready → readyok。全体は handshakeTimeoutMs(15s) の内側(SecureSession 側の期限が同時に走る)
+        var done = await Task.WhenAny(_usiOkSeen.Task, Task.Delay(TimeSpan.FromSeconds(12), CancellationToken.None)).ConfigureAwait(false);
+        if (done != _usiOkSeen.Task || ct.IsCancellationRequested)
         {
-            RespondSafe(false, "ENGINE_NO_UCIOK");
+            DumpEngineDiagnostics("no usiok within 12 s");   // 無応答ならエンジン出力をログへ(切り分け材料)
+            RespondSafe(false, "ENGINE_NO_USIOK");
             Destroy("engine did not answer usi");
             return;
         }
@@ -113,14 +118,43 @@ public sealed class EngineSession
         done = await Task.WhenAny(_readyOkSeen.Task, Task.Delay(TimeSpan.FromSeconds(12), CancellationToken.None)).ConfigureAwait(false);
         if (done != _readyOkSeen.Task)
         {
+            DumpEngineDiagnostics("no readyok within 12 s");
             RespondSafe(false, "ENGINE_NO_READYOK");
             Destroy("engine did not answer isready");
             return;
         }
 
         // ここから先で HS の相手は AUTH を送ってくる。readyok までの stdout は Established 時に RELIABLE flush(OnEstablished)
-        _log.Info($"session={SidShort} engine ready (uciok+readyok seen), responding HS ok");
+        _log.Info($"session={SidShort} engine ready (usiok+readyok seen), responding HS ok");
         RespondSafe(true, null);
+    }
+
+    // ================= ハンドシェイク失敗時の診断出力 =================
+
+    private void PeekStderr(string? line)
+    {
+        if (line is null) return;
+        lock (_lock)
+        {
+            if (_stderrPeek.Count < MaxPeekLines) _stderrPeek.Add(line);   // 上限に達したら以降は本当に捨て読み
+        }
+    }
+
+    /// <summary>エンジン無応答/異常終了の切り分け用。捕捉中の stdout(boot lines)+ stderr プレビューを warn でダンプする。
+    /// エンジンの出力自体は平文で機密でない(agent 自身のローカルログ)。定数評価中の大量出力に備え行数・長さとも上限。</summary>
+    private void DumpEngineDiagnostics(string stage)
+    {
+        List<string> stdout, stderr;
+        lock (_lock)
+        {
+            stdout = [.. _bootLines];
+            stderr = [.. _stderrPeek];
+        }
+        _log.Warn($"session={SidShort} engine diagnosis ({stage}): stdout={stdout.Count} line(s), stderr(preview)={stderr.Count} line(s)");
+        foreach (var l in stdout.Take(MaxPeekLines)) _log.Warn($"session={SidShort}   engine| {Trunc(l)}");
+        foreach (var l in stderr) _log.Warn($"session={SidShort}   engine! {Trunc(l)}");
+
+        static string Trunc(string s) => s.Length <= 200 ? s : s[..200] + "…(truncated)";
     }
 
     /// <summary>キャパ超過(NO_CAPACITY 等)でエンジンを起動せずに拒否する(§6 v4.3: 拒否は平文 HS_RESP)。</summary>
@@ -137,7 +171,9 @@ public sealed class EngineSession
     private void OnEngineLine(string line)
     {
         var token = FirstToken(line);
-        if (token.Equals("uciok", StringComparison.OrdinalIgnoreCase)) _uciokSeen.TrySetResult(true);
+        // shogidokoro2.stars.ne.jp/usi.html(USI 正式定義)では usi への応答は **usiok**。
+        // UCI からの移植エンジンが uciok を返す例があるため両方許容する(行自体は無加工で GUI に転送済み)
+        if (token.Equals("usiok", StringComparison.OrdinalIgnoreCase) || token.Equals("uciok", StringComparison.OrdinalIgnoreCase)) _usiOkSeen.TrySetResult(true);
         else if (StreamClassifier.IsEngineReadyOk(line)) _readyOkSeen.TrySetResult(true);
 
         string? toSend;
@@ -168,7 +204,7 @@ public sealed class EngineSession
             _bootLines.Clear();
             _bootFlushed = true;
         }
-        // 起動出力(id/option/uciok/readyok)を RELIABLE で先頭に配送(§9.1)。
+        // 起動出力(id/option/usiok/readyok)を RELIABLE で先頭に配送(§9.1)。
         // SecureSession の内部ロック内から呼ばれており、同時に走る送信(SendLine は同じロックを待つ)より確実に先になる
         foreach (var line in pending) Session.SendLine(line, StreamKind.Reliable);
 
@@ -260,6 +296,7 @@ public sealed class EngineSession
         }
 
         _log.Warn($"session={SidShort} engine process exited");
+        DumpEngineDiagnostics("engine process exited unexpectedly");
         // §10: USI はコメント行 `#` を無視するため、GUI のログに理由を出す正当なチャネルとして使う
         try { Session.SendLine("# USIAgent: engine died, session closed", StreamKind.Reliable); } catch { /* 想定内 */ }
         _ = CloseSessionAsync("ENGINE_DIED");

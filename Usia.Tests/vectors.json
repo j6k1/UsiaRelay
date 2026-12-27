@@ -1,0 +1,16 @@
+{
+  "note": "spec.md v4.3 §16-1 test vectors. regenerate: USIA_GEN_VECTORS=1 then run Vectors_Regenerate",
+  "wireVersion": 5,
+  "keyB64": "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o=",
+  "sessionIdB64": "AAECAwQFBgcICQoLDA0ODw==",
+  "nonceEB64": "paSnpqGgo6KtrK+uqairqg==",
+  "cases": [
+    {"name":"auth_init_seq0","keyRole":"init","agent":"short","type":"Auth","stream":"RELIABLE","seq":0,"ptUtf8":"","headerHex":"050D000102030405060708090A0B0C0D0E0F03000000000000000000686F6D652D73686F67692D3031","ctTagB64":"fm568gBaAmvUe1+hKPUdDQ=="},
+    {"name":"data_rel_s1_go_jp","keyRole":"init","agent":"short","type":"Data","stream":"RELIABLE","seq":1,"ptUtf8":"go btime 3000 byoyomi 30\u002B6","headerHex":"050D000102030405060708090A0B0C0D0E0F04000000000000000001686F6D652D73686F67692D3031","ctTagB64":"g3UI+LBp/yt7s1ZKWrWiGEWB45p6qNK5HcpVjMfWoinq4+j5NXYSmdnT"},
+    {"name":"data_lossy_s1_info_jp","keyRole":"resp","agent":"short","type":"Data","stream":"LOSSY","seq":1,"ptUtf8":"info depth 24 seldepth 31 score cp 46 string \u5148\u624B \u8C4A\u795E","headerHex":"050D000102030405060708090A0B0C0D0E0F04010000000000000001686F6D652D73686F67692D3031","ctTagB64":"+8RbiuNaJZYB5OCA/9HsbQ2eMaSjhlTxOE3iphfdgDpLDYalto04eUXV5L7GaKSNvSHVSVF2cBRLh0LBQd9Y31Z66ThOu7bERSg="},
+    {"name":"ack_rel_s2","keyRole":"resp","agent":"short","type":"Ack","stream":"RELIABLE","seq":2,"ptUtf8":"{\u0022ackR\u0022:1,\u0022ackL\u0022:0}","headerHex":"050D000102030405060708090A0B0C0D0E0F05000000000000000002686F6D652D73686F67692D3031","ctTagB64":"n58kORvnRTO9zl/RqMH1+DY8sut0mmHvt5xUMVipozkfHko="},
+    {"name":"chclose_rel_s3","keyRole":"init","agent":"long40","type":"ChClose","stream":"RELIABLE","seq":3,"ptUtf8":"{\u0022reason\u0022:\u0022RETRY_EXHAUSTED\u0022}","headerHex":"0528000102030405060708090A0B0C0D0E0F0600000000000000000341414141414141414141424242424242424242424343434343434343434344444444444444444444","ctTagB64":"uzN+JLVdi9P3L6wGythXRcW3EttqKBaDC815KHbJjaSgS8KQh//0z3X7YQI="},
+    {"name":"data_longagent_s1","keyRole":"resp","agent":"long40","type":"Data","stream":"RELIABLE","seq":1,"ptUtf8":"bestmove 7g7f","headerHex":"0528000102030405060708090A0B0C0D0E0F0400000000000000000141414141414141414141424242424242424242424343434343434343434344444444444444444444","ctTagB64":"Qt75QkvEOLn7Zz3eQRUAEndE4npLu+sPC7Qlpjw="},
+    {"name":"ping_lossy_s9","keyRole":"init","agent":"long40","type":"Ping","stream":"LOSSY","seq":9,"ptUtf8":"","headerHex":"0528000102030405060708090A0B0C0D0E0F0701000000000000000941414141414141414141424242424242424242424343434343434343434344444444444444444444","ctTagB64":"y2hFKX1XeDI05wLVWK2XhQ=="}
+  ]
+}

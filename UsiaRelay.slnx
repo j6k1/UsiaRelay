@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Usia.Shared/Usia.Shared.csproj" />
+  <Project Path="Usia.Relay/Usia.Relay.csproj" />
+  <Project Path="Usia.RemoteAgent/Usia.RemoteAgent.csproj" />
+  <Project Path="Usia.Proxy/Usia.Proxy.csproj" />
+  <Project Path="Usia.Tests/Usia.Tests.csproj" />
+</Solution>

@@ -123,16 +123,20 @@ journalctl -u usirelay -f    # "UsiRelay listening on http://0.0.0.0:8710" が�
 # または .\UsiRemoteAgent.exe C:\usia\remoteagent.json
 ```
 
-任意で watchdog バッチ(クラッシュ=exit 1 は 3 秒後に再起動、**設定エラー=exit 2 はループさせず停止**):
+任意で watchdog バッチ(リポジトリ同梱の [`scripts/agent-watch.bat`](scripts/agent-watch.bat) を使う)。**クラッシュ=exit 1 は 3 秒後に再起動、正常終了=exit 0 と設定エラー=exit 2 は停止**という終了コード制御になっている。
 
-```bat
-@echo off
-:loop
-UsiRemoteAgent.exe remoteagent.json
-if errorlevel 2 ( echo config error - stop & exit /b 2 )
-timeout /t 3 >nul
-goto loop
+使い方: `agent-watch.bat` を `UsiRemoteAgent.exe`(と `remoteagent.json`)と同じディレクトリに置いて**ダブルクリック起動**(このバッチ経由で exe が立ち上がる形)。ログオン時に自動開始したい場合はタスク スケジューラの「ログオン時」トリガーでこの bat を登録する。watchdog なしの直接起動でも動作は同じ(クラッシュ時に再起動されないだけ)。
+
 ```
+配置例:
+C:\usia\agent\UsiRemoteAgent.exe
+C:\usia\agent\remoteagent.json
+C:\usia\agent\agent-watch.bat     ← 終了コードの履歴は watchdog.log に追記される
+```
+
+**停止方法**: そのウィンドウで **Ctrl+C** → UsiRemoteAgent が graceful にエンジン回収後に終了し(exit 0)、「Terminate batch job (Y/N)?」と聞かれるので **Y**。exit 0 は watchdog 側でも「意図的な停止」として扱われるため、うっかり N を押してもループには戻らない。ウィンドウの × ボタンでも即停止できる(設計上クリーンスタートなので安全だが、エンジンは stdin EOF 検知任せになるため Ctrl+C を推奨)。
+
+> **やってはいけないこと**: タスクマネージャー等で `UsiRemoteAgent.exe` だけ kill すると、watchdog がクラッシュ(exit 1)とみなして再起動してしまう。停止は必ず上の手順で行うこと。
 
 `connected to ws://...` がログ(stderr)に出れば VPS に接続済み。エンジンは**GUI から要求が来たときだけ起動する**(起動時点ではエンジン 0 個。まっさら起動が仕様)。
 

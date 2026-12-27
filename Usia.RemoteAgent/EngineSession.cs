@@ -7,7 +7,7 @@ namespace Usia.RemoteAgent;
 /// 1 sessionId ↔ 1 エンジン子プロセス ↔ 1 SecureSession(Responder)。spec.md v4.3 §6 step2 / §9.3 / §10。
 ///
 /// ・起動: usi → (id/option/usiok を捕捉) → isready → readyok で RespondHandshake(ok)。
-///   捕捉したブート出力は Established イベント時に RELIABLE で一斉配送する(§9.1: GUI の設定に影響する行は RELIABLE)
+///   捕捉したブート出力は readiness 判定と診断専用で **GUI には配送しない**(v4.3.3 §14。二重表示が将棋所を混乱させた)
 /// ・parking(§9.3): peer 不在でもエンジンは kill しない。peer なしの探索が searchWithoutPeerSec を超えたときだけ退避
 /// ・エンジン異常終了(§10): コメント行 + CH_CLOSE{ENGINE_DIED} で明示的に終わる。復活は試みない
 /// </summary>
@@ -181,8 +181,8 @@ public sealed class EngineSession
         {
             if (token.Equals("bestmove", StringComparison.OrdinalIgnoreCase)) _engineBusySinceMs = -1;
 
-            // ブート期(=確立前のイベント通知前)は捕捉するだけ。
-            // OnEstablished は SecureSession の内部ロック内から呼ばれるため、この分岐以降の SendLine より必ず先に ring へ載る
+            // ブート期(=確立前)は捕捉するだけ。確立時に破棄し GUI には渡さない(v4.3.3 §14)。
+            // GUI に届くのは自分自身が送った usi/isready のライブ応答だけで、直接起動と同一の見え方になる
             if (!_bootFlushed && !Session.IsEstablished)
             {
                 _bootLines.Add(line);
@@ -197,18 +197,19 @@ public sealed class EngineSession
 
     private void OnEstablished()
     {
-        List<string> pending;
+        int suppressed;
         lock (_lock)
         {
-            pending = [.. _bootLines];
+            suppressed = _bootLines.Count;   // v4.3.3: ブート出力は診断専用。GUI には配送しない(§14)
             _bootLines.Clear();
-            _bootFlushed = true;
+            _bootFlushed = true;             // 以降、エンジン stdout はライブ転送へ切替
         }
-        // 起動出力(id/option/usiok/readyok)を RELIABLE で先頭に配送(§9.1)。
-        // SecureSession の内部ロック内から呼ばれており、同時に走る送信(SendLine は同じロックを待つ)より確実に先になる
-        foreach (var line in pending) Session.SendLine(line, StreamKind.Reliable);
 
-        _log.Info($"session={SidShort} established ({pending.Count} boot lines flushed reliable)");
+        // リアルな USI エンジンは usi/isready に一度しか応答しない。エージェント内部ハンドシェイクの
+        // 応答(id/option/usiok/readyok)をフラッシュすると id/option が二重になり、将棋所の option
+        // 解析・日本語翻訳が混乱した(設定画面が再生表示される/対局開始時に <id..usiok が出現)。
+        // GUI に届くのは自分自身が送った usi/isready のライブ応答だけ = 直接起動と等価な挙動。
+        _log.Info($"session={SidShort} established (boot output suppressed: {suppressed} lines, not forwarded)");
     }
 
     // ================= GUI stdin → エンジン =================

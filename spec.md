@@ -1,4 +1,4 @@
-# USI リレー対局システム 設計書 v4.3
+# USI リレー対局システム 設計書 v4.3.1(wire ver=5 のまま・実装確定注記追加)
 
 対象: 自宅PC の将棋エンジン(USI)を、VPS 上のリレー経由で外部 PC の GUI から利用する
 実装言語: .NET (.NET 10 LTS 想定 / API は .NET 8 互換)
@@ -190,6 +190,7 @@ switch (h.type) {
 - 「再接続後は未 ack の再送が終わるまで新規 DATA を混ぜない」を MUST とすれば、受信側に out-of-order バッファは不要(`seq > expected` は常に stall 意味論になる)
 - **重複配信は安全**:GUI が `bestmove` を処理済みでも ACK が届かず再送が来れば `seq < expected` で破棄され、二重着手は起きない。逆向きの `go` 消失(エンジンが無応答に見える)も同じ機構で検出・回復する
 - **GUI の終了**:stdin EOF で Proxy はまず `quit`(RELIABLE)を送り、ACK か 2×rtoBaseMs まで待ってから WS を閉じる(MUST)。Proxy が先に死んで quit 不達の場合は §9.3 の parking→LRU/上限時間でエンジンが回収される
+- **ring に載るのは DATA だけではない**:共有 seq を消費する RELIABLE フレーム(ACK/PING/PONG/CH_CLOSE)も**無条件に ring へ**。制御フレームを再送源から外すと(同種差し替え式を含む)、紛失した seq が永久に復元されず peer 側に空洞が残って go-back-N が壊れる(v4.3 実装で確定・回帰テスト済み)
 
 ### 9.3 parking(GUI link 消失中)
 
@@ -199,6 +200,9 @@ switch (h.type) {
 peer がいない状態での思考は searchWithoutPeerSec(既定600s)まで。超過は quit + セッション破棄(CPU保護)
 maxEngines に空きが必要なときのみ、最も古い切断中セッションを LRU で退避 → quit + CH_CLOSE{EVICTED}
 ```
+
+- parking 中は ring の再送・RTO/pong/gap のエスカレーションを止めるだけでなく、**周期性 ACK の新規生成も停止**する(中継先がないのに seq を消費し続け、復帰時に ACK の間で seq が空洞になる)。復帰後最初の受信で coalesce ACK を返し、RTO ベースラインはリセット(v4.3 実装で確定)
+- parking の開始/終了は relay の CTL_CH_OPENED/CLOSED ヒント(§5.1 非信頼)を在席判定に使う。ヒントを逃しても transport 切断検知や疎通失敗から同じ状態に収束する(ヒントは最適化であって正典ではない)
 
 ## 10. クリーンスタート方針と障害マトリクス
 
@@ -268,7 +272,7 @@ Registry: agentId → EngineLink(WS1本) / (agentId,sessionId) → GuiLink?
 | `stallRetriggerMs / gapUnrecoverableMs` | 2×rto / 8000 | RELIABLE 空洞の促進と最終エスカレーション |
 | `pingIdleMs / pongTimeoutMs` | 20000 / 10000 | アプリ層死活監視 |
 | `handshakeTimeoutMs` | 15000 | HS_INIT→AUTH。§6 step2 のエンジン起動〜isready 完了を待つため余裕を取り 5s→15s(エンジン別上書きは未決、§17) |
-| `maxFrameBytes` | 65536 | WebSocket メッセージ 1 通の上限(header 込み)。超過は受信側 close(1009)。`.NET ClientWebSocket` では `Options.MaxReceivedMessageSize` を同値に設定する |
+| `maxFrameBytes` | 65536 | WebSocket メッセージ 1 通の上限(header 込み)。超過は受信側 close(1009)。**実装上注意**: .NET の `ClientWebSocketOptions` に `MaxReceivedMessageSize` は存在しない(WCF と混同しやすい)。`ReceiveAsync` のバッファは呼び出し側が持つだけなので、累積メッセージ組み立て時に上限を超えたらその場で close(1009) する実装が必須(v4.3 実装確認済み) |
 | `sessionQueueFrames / Bytes`(VPS) | 64 / 256KB(per session)、全体 8MB | agent link down 時の保持 |
 | `maxPendingHandshakes`(VPS) | 8、IP あたり 10/min(`Microsoft.AspNetCore.RateLimiting`) | スキャナ対策。**可用性**目的であり認証の補強ではない(32B鍵のため総当たりは計算量的に不可能) |
 
@@ -306,6 +310,8 @@ Registry: agentId → EngineLink(WS1本) / (agentId,sessionId) → GuiLink?
 - 転送時は**行終端 CR/LF を含めない**(1 メッセージ = 1 コマンド)。受信側は LF で再結合して stdio に渡す(エンジンの改行差異を吸収)
 - `RedirectStandardInput/Output` に加え **stderr も必ず読むか捨てる**(溜まるとデッドロック)
 - underlying socket の **TCP_NODELAY を有効化**(USI は 1 行が短い。Nagle+遅延ACK で往復に数十ms乗り、対局クロックを壊す)。`ClientWebSocketOptions.KeepAliveInterval` も設定しアプリ層 PING と併用
+- **.NET 10 の `Console.In.ReadLineAsync(CancellationToken)` はリダイレクト済み stdin に対して同期的にブロックする**。async メソッドの同期プロローグで素直に呼ぶと呼び出し側スレッドが凍り、並行待受していた終了シグナル(exitTcs 等)が見えないまま EOF まで居座る(e2e phase B で発見)。UsiProxy は stdin ポンプを `Task.Run` で別スレッドに逃がして回避している
+- エンジンの**起動出力は 2 回現れるのが正常**:ハンドシェイク確立時に HS 前に捕捉した boot lines を RELIABLE flush した後、GUI が自分で送った `usi`/`isready` も通常転送されるため。USI クライアントは id 行の重複を許容するので dedup はしない(単純さ優先)
 
 ## 15. .NET API とプロジェクト構成
 
@@ -362,3 +368,4 @@ UsiaRelay.sln
 | v4.1 | RELIABLE/LOSSY の2系統化(`info` で ring buffer が枯渇する問題への対応)、journal と gameId を導入 |
 | **v4.2** | **状態の永続化を全面撤廃**(journal・コマンド replay・gameId・RESUME・SUSPENDED・resultRetentionSec を削除)。異常系はまっさら起動とする方針を確定。parking(生存中はエンジンを kill しない)を追加。ヘッダ 35 バイトに統一 |
 | **v4.3** | **AES-GCM ノンスのストリーム間衝突を修正**(§7 nonce[0]=streamTag)。`agentId` を可変長 ≤128B に拡張しヘッダ=固定 28B+idLen(wire ver=5、HKDF info も対で更新)。RELIABLE に `stop` 追加+方向別既定分類。NO_CAPACITY は平文通知に確定(偽造=切断と等価)。UsiProxy の WS 自動再接続と quit flush 順序を明文化。CTL_* の受信分岐・PING/PONG body・maxFrameBytes を定義、handshakeTimeoutMs 5s→15s。**運用は手動起動原則に確定**(RemoteAgent は任意で watchdog バッチ、Relay 本番のみ systemd、DPAPI 廃止→OS ファイル権限) |
+| **v4.3.1** | **ワイヤ変更なしの実装確定**:ring は全 RELIABLE フレーム(ACK/PING/PONG/CH_CLOSE 含む)を保持——制御フレームの差し替え式は go-back-N の空洞を作るため却下(§9.2)。parking 中は周期性 ACK の生成も停止(§9.3)。`ClientWebSocketOptions.MaxReceivedMessageSize` は .NET に存在しないので maxFrameBytes は受信組み立て時に強制(§12)。.NET 10 `Console.In.ReadLineAsync(ct)` の同期ブロック回避と起動出力の二重表示を明記(§14)。e2e スモーク 3 フェーズ(確立/NO_CAPACITY/Relay 再起動透過復旧)全パス |

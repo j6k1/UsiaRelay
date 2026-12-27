@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <LangVersion>latest</LangVersion>
+        <!-- spec §13: 本番は framework-dependent。exe 名は UsiRelay とする -->
+        <AssemblyName>UsiRelay</AssemblyName>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../Usia.Shared/Usia.Shared.csproj" />
+    </ItemGroup>
+
+</Project>

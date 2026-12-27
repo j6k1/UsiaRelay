@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <LangVersion>latest</LangVersion>
+        <IsPackable>false</IsPackable>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+        <PackageReference Include="xunit" Version="2.9.2" />
+        <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="../Usia.Shared/Usia.Shared.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <!-- §16-1 テストベクトル。生成は USIA_GEN_VECTORS=1 を設定して Vectors_Regenerate を実行 -->
+        <Content Include="vectors.json" CopyToOutputDirectory="PreserveNewest" Condition="Exists('vectors.json')" />
+    </ItemGroup>
+
+</Project>

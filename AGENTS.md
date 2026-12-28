@@ -1,6 +1,6 @@
 # AGENTS.md — UsiaRelay
 
-設計の唯一の権威は `spec.md`（USI 将棋エンジン遠隔対局、v4.3.2 / wire ver=5）。既存コードを「踏襲すべきパターン」として扱わないこと。実装前に該当セクションを読むこと。
+設計の唯一の権威は `spec.md`（USI 将棋エンジン遠隔対局、v4.3.6 / wire ver=5）。既存コードを「踏襲すべきパターン」として扱わないこと。実装前に該当セクションを読むこと。
 
 ## 実行環境: .NET 10 LTS（移行済み・検証済み）
 - インストール済み SDK: 8.0.204 / 10.0.405。`global.json` は `"10.0.0"` + `rollForward: latestMinor` にピン留め済みで、新規プロジェクトは `net10.0` をターゲットにする。
@@ -26,4 +26,6 @@
 - Relay(VPS) はバイト転送のみ: 復号しない、鍵を持たない、平文をログに出さない。再起動は CTL_ENGINE_ID 再宣告で透過（§11）。
 - 共通鍵 K を直接 AES-GCM に使わない（HKDF の ikm のみ、§4）。**AES-GCM ノンスは byte[0] に streamTag(flags&1) が必須**——ストリーム間同一 seq で同一鍵・同一ノンス衝突になる（§7）。ヘッダ=固定 28B+agentId(UTF-8 ≤128B) の可変長で wire ver=5。タグ検証失敗は close(1002) で再試行しない（§5–8）。
 - **ring は全 RELIABLE フレーム（ACK/PING/PONG/CH_CLOSE 含む）を保持**。「同種差し替え式」に戻すと go-back-N に永久空洞が残る（§9.2・v4.3.1）。parking 中は周期性 ACK の生成も止める（§9.3）。
+- **エージェントは GUI と無関係に usi/isready を送らない**（v4.3.5 §6/§14）: HS はプロセス生存確認のみで ok、確立後は純パススルーで**内容変換ゼロ**。exactly-once フィルタは `option` 消失退歩を起こし撤去済み（重複ブロックは GUI が usi を複数回送った場合のみ＝direct-launch と同一挙動）。`id`/`option`/`usiok` は RELIABLE（§9.1）。エンジン無応答は HS 拒否でなく確立後 wdog（コメント行+CH_CLOSE{ENGINE_NO_USIOK/ENGINE_NO_READYOK}）で告げる。内部 probe を復活させると一度きり応答のエンジン（tiger）が壊れる
+- **エンジン stdin への書き込みは単一ポンプ直列化 MUST**（v4.3.6 §14）: フレーム到着ごとに `StreamWriter.WriteAsync` を fire-and-forget で多重起動しない。StreamWriter はスレッドセーフでなく、burst（確立時 flush・将棋所の setoption→position→go 連打）で**例外なく行が黙って消える**（実事故り: `go` がエンジンに届かず「engine lines since go = 0」）。受信経路はチャネルに積むだけ、専任ポンプが行単位 write+flush を不可分に直列実行し、quit も含む全書き込みを同一ポンプ経由にする
 - UsiRemoteAgent は Linux でも動くこと。DPAPI / ProtectedData など Win32 固有 API を共有コードに入れない（鍵保護は OS ファイル権限、§4・§15）。

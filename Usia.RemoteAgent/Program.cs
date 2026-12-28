@@ -57,7 +57,7 @@ internal static class Program
         var hub = new AgentHub(cfg, log);
         using var loopLifetime = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token);
 
-        // parking 監視 + 死んだセッションの掃除(5s 周期)
+        // parking 監視 + プロトコル wdog + 死んだセッションの掃除(5s 周期)
         _ = SweepLoopAsync(hub, loopLifetime.Token);
 
         await ConnectLoopAsync(hub, cfg, log, shutdownCts.Token).ConfigureAwait(false);
@@ -326,6 +326,8 @@ internal sealed class AgentHub(RemoteAgentConfig cfg, AgentLog log)
     {
         foreach (var (hex, s) in _sessions.ToArray())
         {
+            s.SearchingTick(); // 探索中の診断心拍(エンジン無応答 vs リレー取りこぼしの現場切り分け)
+            s.WatchdogTick();  // プロトコル wdog(§14 v4.3.5): GUI の usi/isready にエンジンが応答しなければ理由付きで閉じる
             if (s.ParkingExpired(out var why))
             {
                 if (_sessions.TryRemove(hex, out var dead))

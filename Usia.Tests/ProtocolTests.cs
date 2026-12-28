@@ -399,7 +399,18 @@ public class ProtocolTests
         Assert.Equal(StreamKind.Reliable, StreamClassifier.ClassifyEngineLine("readyok"));
         Assert.Equal(StreamKind.Lossy, StreamClassifier.ClassifyEngineLine("info depth 10 score cp 33 string 角交換"));
         Assert.Equal(StreamKind.Lossy, StreamClassifier.ClassifyEngineLine("bestmova typo-ish"));     // 部分一致させない(先頭トークン完全一致)
-        Assert.Equal(StreamKind.Lossy, StreamClassifier.ClassifyEngineLine("id name Unknown Engine"));
+
+        // v4.3.5 §9.1: ハンドシェイク出力は純パススルーで配送保証が必要 → RELIABLE(有界なので ring を圧迫しない)
+        Assert.Equal(StreamKind.Reliable, StreamClassifier.ClassifyEngineLine("id name Unknown Engine"));
+        Assert.Equal(StreamKind.Reliable, StreamClassifier.ClassifyEngineLine("option name Hash type spin default 64"));
+        Assert.Equal(StreamKind.Reliable, StreamClassifier.ClassifyEngineLine("usiok"));
+        Assert.Equal(StreamKind.Reliable, StreamClassifier.ClassifyEngineLine("uciok"));   // UCI 移植エンジン救済(v4.3.2)は分類でも対称に
+
+        Assert.True(StreamClassifier.IsEngineHandshakeOutput("id author Somebody"));       // exactly-once フィルタの基準(§14 v4.3.5)
+        Assert.True(StreamClassifier.IsEngineHandshakeOutput("usiok"));
+        Assert.False(StreamClassifier.IsEngineHandshakeOutput("bestmove 7g7f"));
+        Assert.False(StreamClassifier.IsEngineHandshakeOutput("readyok"));                 // readyok は isready の応答。ハンドシェイクブロックではない
+        Assert.False(StreamClassifier.IsEngineHandshakeOutput("info string options loaded"));
     }
 
     [Fact]

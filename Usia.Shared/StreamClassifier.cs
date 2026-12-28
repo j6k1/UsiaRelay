@@ -7,8 +7,10 @@ namespace Usia.Shared;
 /// </summary>
 public static class StreamClassifier
 {
-    /// <summary>エンジン側 RELIABLE ホワイトリスト(固定)。未知のエンジン出力は LOSSY。</summary>
-    private static readonly HashSet<string> EngineReliable = new(StringComparer.OrdinalIgnoreCase) { "bestmove", "readyok" };
+    /// <summary>エンジン側 RELIABLE ホワイトリスト。未知のエンジン出力は LOSSY。
+    /// v4.3.5: ハンドシェイク出力(id/option/usiok|uciok)を追加 — 純パススルー(§6)では確立時 flush が無くなり
+    /// これらの配送保証が失われるため。行数は有界で起動時にしか現れないので `info` のような ring 圧迫はしない(§9.1)</summary>
+    private static readonly HashSet<string> EngineReliable = new(StringComparer.OrdinalIgnoreCase) { "bestmove", "readyok", "id", "option", "usiok", "uciok" };
 
     /// <summary>
     /// GUI→エンジン方向は常に RELIABLE。定数として公開するが、ホワイトリスト
@@ -24,8 +26,19 @@ public static class StreamClassifier
         return EngineReliable.Contains(token) ? StreamKind.Reliable : StreamKind.Lossy;
     }
 
-    /// <summary>起動シーケンス(usi 応答の id/option/usiok、定数評価中の出力など)の取り出し用。ブート捕捉分は RELIABLE で送る。</summary>
+    /// <summary>readyok 判定(GUI の isready への応答)。wdog の解除条件に使う。</summary>
     public static bool IsEngineReadyOk(string line) => FirstToken(line).Equals("readyok", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>ハンドシェイク出力(`usi` への応答である id/option/usiok|uciok 群)か。
+    /// 用途は wdog の解除検出のみ(§14 v4.3.5)。配送自体は純パススルーで内容を変換しない。</summary>
+    public static bool IsEngineHandshakeOutput(string line)
+    {
+        var token = FirstToken(line);
+        return token.Equals("id", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("option", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("usiok", StringComparison.OrdinalIgnoreCase)
+            || token.Equals("uciok", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static string FirstToken(string line)
     {

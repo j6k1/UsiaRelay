@@ -1,4 +1,4 @@
-# USI リレー対局システム 設計書 v4.3.3(wire ver=5 のまま・起動出力の二重配送を廃止)
+# USI リレー対局システム 設計書 v4.3.6(wire ver=5 のまま・純パススルー/stdin 単一ポンプ)
 
 対象: 自宅PC の将棋エンジン(USI)を、VPS 上のリレー経由で外部 PC の GUI から利用する
 実装言語: .NET (.NET 10 LTS 想定 / API は .NET 8 互換)
@@ -94,7 +94,10 @@ offset size field
 
 ```
 1. P→A HS_INIT {ver:5, sessionId, engine:"gyo"}
-2. A   : maxEngines と空きを確認 → エンジンを新規起動し `usi`→**`usiok`**(§14)/ `isready`→`readyok` の応答を待つ
+2. A   : maxEngines と空きを確認 → **エンジンプロセスを起動するだけで、生存すれば ok と応答**(v4.3.5 純パススルー。
+         エージェントは `usi`/`isready` を自送しない——`usi` にプロセスあたり一度しか応答しないエンジン(tiger)で
+         内部 probe が唯一の応答を食い、GUI が id/option を取れなくなるため。§14)。USI プロトコルは確立後の
+         GUI の最初のコマンドから始まる。起動直後に即終了した場合のみ HS_RESP {ok:false, err:"ENGINE_START_FAILED"}
          満杯なら HS_RESP {ok:false, err:"NO_CAPACITY"}(拒否通知は平文のまま。偽造は VPS が自ら切断するのと同等で §2 が許容済み)
 3. A→P HS_RESP {ver:5, sessionId, nonceE, ok:true | err}
 4. 双方 salt=sessionId||nonceE から kInit/kResp を導出
@@ -164,11 +167,12 @@ switch (h.type) {
 
 | ストリーム | USI コマンド | ring buffer / 再送 / gap判定 |
 |---|---|---|
-| **RELIABLE** (flags bit0=0) | GUI→: `position` `go` `stop` `setoption` `isready` `ucinewgame` `quit`<br>エンジン→: **`bestmove`** `readyok` | あり(必須) |
+| **RELIABLE** (flags bit0=0) | GUI→: `position` `go` `stop` `setoption` `isready` `ucinewgame` `quit`<br>エンジン→: **`bestmove`** `readyok` + ハンドシェイク出力 `id...` `option...` `usiok`(v4.3.5) | あり(必須) |
 | **LOSSY** (bit0=1) | `info ...`(探索中の中継出力)、その他状態を変えない出力 | なし。欠落しても gap 判定せず破棄してよい(メトリクスのみ) |
 
 - 分類を間違えると致命的。**盤面・思考結果に影響する行はすべて RELIABLE**。`info` は LOSSY にしないと深い探索で ring buffer を枯渇させ、正常対局中に RETRY_EXHAUSTED を誘発する
 - 既定の向きを分ける: **エンジン→GUI の未知出力のみ LOSSY**(表示専用で安全側)。逆に **GUI→エンジンの未知コマンドは RELIABLE 既定**(`stop` のような致命コマンドの読み落とし防止。GUI 発信は低頻度なので ring buffer 枯渇の懸念なし)。エンジン側 RELIABLE は上記ホワイトリストで固定
+- v4.3.5: ハンドシェイク出力(`id`/`option`/`usiok`)を RELIABLE に格上げ——純パススルー(§6)では確立時 flush という再送メカニズムが無くなり配送保証が要るため。有界で起動時にしか現れないので `info` のような ring 圧迫にはならない
 
 ### 9.2 ACK と再送(RELIABLE のみ)
 
@@ -312,7 +316,9 @@ Registry: agentId → EngineLink(WS1本) / (agentId,sessionId) → GuiLink?
 - **`usi` への応答は `usiok`**(正式定義: shogidokoro2.stars.ne.jp/usi.html。チェス UCI の `uciok` ではない)。v4.3.1 実装までは `uciok` を待っていたバグがあり、準拠エンジン(将棋所登録可能なもの)を無応答と誤認して拒否していた。v4.3.2 で **両トークン許容**に修正(UCI 移植で `uciok` を返す引擎の救済)。ハンドシェイク失敗時、エージェントは捕捉済み stdout と stderr プレビューを上限付き(12 行・各行 200 字)でログにダンプする
 - underlying socket の **TCP_NODELAY を有効化**(USI は 1 行が短い。Nagle+遅延ACK で往復に数十ms乗り、対局クロックを壊す)。`ClientWebSocketOptions.KeepAliveInterval` も設定しアプリ層 PING と併用
 - **.NET 10 の `Console.In.ReadLineAsync(CancellationToken)` はリダイレクト済み stdin に対して同期的にブロックする**。async メソッドの同期プロローグで素直に呼ぶと呼び出し側スレッドが凍り、並行待受していた終了シグナル(exitTcs 等)が見えないまま EOF まで居座る(e2e phase B で発見)。UsiProxy は stdin ポンプを `Task.Run` で別スレッドに逃がして回避している
-- エンジンの**起動出力は 2 回現れるのが正常**:ハンドシェイク確立時に HS 前に捕捉した boot lines を RELIABLE flush した後、GUI が自分で送った `usi`/`isready` も通常転送されるため。USI クライアントは id 行の重複を許容するので dedup はしない(単純さ優先)
+- **純パススルー・内容変換ゼロ(v4.3.5)**: エージェントは `usi`/`isready` を自発送信しない(§6)。HS はプロセス生存確認だけで ok を返し、以降はエンジン stdout をそのまま転送する。重複ブロックは GUI が自ら `usi` を複数回送ったときに限り、応答も 1:1 で増える = direct-launch と同一の挙動なので介入しない。一時導入した状態付き exactly-once フィルタは、ブロック途中(`option` 以降・`usiok`)まで殺す退歩を起こしたため撤去——透明性優先。確立前に出た出力(non-spec な前置き print)のみ保険で buffer し Established 時に RELIABLE flush
+- **「エンジンが USI を話さない/応答しない」は HS では弾かず wdog で検出(v4.3.5)**: GUI の最初の `usi` 転送後 12s 以内にハンドシェイク出力がなければコメント行 + CH_CLOSE{ENGINE_NO_USIOK}、`isready` 転送後に readyok がなければ {ENGINE_NO_READYOK}。いずれも agent ログに stdout/stderr を上限ダンプ(切分け材料)
+- **エンジン stdin への書き込みは単一ポンプで直列化 MUST**: フレーム到着ごとに `StreamWriter.WriteAsync` を fire-and-forget で多重起動してはいけない。StreamWriter はスレッドセーフではなく、burst(確立時 flush、将棋所の `setoption×N → position → go` 連打)で**例外なく行が黙って消える**(現場症状: `go` がエンジンに届かず「engine lines since go = 0」)。受信経路はチャネルに積むだけにして、専任ポンプが行単位 write+flush を不可分に直列実行する。quit を含むすべての stdin 書き込みがこのポンプ経由でなければならない(順序=到着順の保証)
 
 ## 15. .NET API とプロジェクト構成
 
@@ -371,3 +377,7 @@ UsiaRelay.sln
 | **v4.3** | **AES-GCM ノンスのストリーム間衝突を修正**(§7 nonce[0]=streamTag)。`agentId` を可変長 ≤128B に拡張しヘッダ=固定 28B+idLen(wire ver=5、HKDF info も対で更新)。RELIABLE に `stop` 追加+方向別既定分類。NO_CAPACITY は平文通知に確定(偽造=切断と等価)。UsiProxy の WS 自動再接続と quit flush 順序を明文化。CTL_* の受信分岐・PING/PONG body・maxFrameBytes を定義、handshakeTimeoutMs 5s→15s。**運用は手動起動原則に確定**(RemoteAgent は任意で watchdog バッチ、Relay 本番のみ systemd、DPAPI 廃止→OS ファイル権限) |
 | **v4.3.1** | **ワイヤ変更なしの実装確定**:ring は全 RELIABLE フレーム(ACK/PING/PONG/CH_CLOSE 含む)を保持——制御フレームの差し替え式は go-back-N の空洞を作るため却下(§9.2)。parking 中は周期性 ACK の生成も停止(§9.3)。`ClientWebSocketOptions.MaxReceivedMessageSize` は .NET に存在しないので maxFrameBytes は受信組み立て時に強制(§12)。.NET 10 `Console.In.ReadLineAsync(ct)` の同期ブロック回避と起動出力の二重表示を明記(§14)。e2e スモーク 3 フェーズ(確立/NO_CAPACITY/Relay 再起動透過復旧)全パス |
 | **v4.3.2** | **バグ修正: `usi` 応答トークンを `usiok` として確定**(§14。正式定義 shogidokoro2.stars.ne.jp/usi.html。v4.3.1 までは UCI の `uciok` を誤って待ち受け、仕様準拠エンジンを拒否していた)。実装は `usiok`/`uciok` 両許容・拒否理由文字列を `ENGINE_NO_USIOK` に変更(自由文字列なのでワイヤ互換への影響なし)。エンジン起動時に子プロセスの実 cwd をログへ、ハンドシェイク失敗時に stdout/stderr 上限ダンプを追加(診断) |
+| v4.3.3 | (実験・**即撤回**) ハンドシェイクで捕捉した起動出力の GUI 配送を抑制し、二重表示を排除しようとした。実運用エンジン(tiger)は `usi` にプロセスあたり一度しか応答せず、エージェントが内部ハンドシェイクで消費すると GUI が id/option を永遠に取得できず将棋所がエンジン再作成を繰り返した。v4.3.4 で撤回 |
+| **v4.3.4** | **v4.3.3 の抑制を撤回し Established 時の RELIABLE flush を復旧**(§14 に戻る)。起動出力の二重表示は USI クライアント側で許容されるため単純さ優先で受け入れる。併せて探索心拍ログを追加: 探索中 ~15s 周期で経過秒と go 以降のエンジン stdout 行数をエージェントログへ出し、「エンジンが無応答」vs「リレー/プロキシが取りこぼし」を現場で切り分けられるようにした(ワイヤ変更なし) |
+| **v4.3.5** | **§6/§14 を純パススルーへ——エージェントは usi/isready を自発送らない**。tiger 実測(`usi` にプロセスあたり一度だけ応答): 内部 probe が唯一の応答を消費し GUI が id/option を取れず登録失敗・エンジン再作成ループ。v4.3.3(抑制)/v4.3.4(flush)ともに対症療法の域を出なかったので設計自体を変更。HS はプロセス生存確認のみで ok、プロトコルは確立後の GUI 初コマンドから(direct-launch と同一の見え方)。エンジン→GUI は**内容変換ゼロ**——一時導入した exactly-once フィルタはブロック途中(`option` 以降・`usiok`)まで殺す退歩(GUI に `id name tiger` の 1 行しか届かない)を起こし撤去。重複ブロックは GUI が usi を複数回送った場合のみで direct-launch と同一挙動。`id`/`option`/`usiok` を RELIABLE へ格上げ(§9.1——flush という再送手段がパススルーでは消えるため)。エンジン無応答は HS 拒否ではなく確立後 wdog(12s)でコメント行+CH_CLOSE{ENGINE_NO_USIOK/ENGINE_NO_READYOK}。stdout/stderr ダンプと探索心拍ログは維持 |
+| **v4.3.6** | **バグ修正: エンジン stdin への書き込みを単一ポンプ直列化 MUST に**(§14、ワイヤ変更なし)。フレーム到着ごとに `StreamWriter.WriteAsync` を fire-and-forget で呼んでいた実装は、burst(確立時 flush・将棋所の setoption→position→go 連打)で StreamWriter の非スレッドセーフ性により**例外なく行を黙って落としていた**(現場症状: `go` がエンジンに届かず「engine lines since go = 0」。e2e でも usi×2+go のうち seq2/seq4 が消失)。受信経路はチャネルに積むだけにし、専任ポンプが行単位 write+flush を不可分に直列実行。quit も含む全 stdin 書き込みを同一ポンプ経由(順序=到着順)へ統一。e2e phase A/B/C 全パス(bestmove 到達・pass-through 2 ブロック・透過復旧を再確認) |
